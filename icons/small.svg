@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>Greyvox</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a1670"/><stop offset="1" stop-color="#0d0221"/></linearGradient>
+    <linearGradient id="left" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fede5d"/><stop offset=".45" stop-color="#ff7edb"/><stop offset="1" stop-color="#b14cff"/></linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffb347"/><stop offset=".45" stop-color="#f043b8"/><stop offset="1" stop-color="#7a28d8"/></linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#ff2ec4" stop-opacity=".55"/><stop offset="1" stop-color="#ff2ec4" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <circle cx="128" cy="132" r="116" fill="url(#glow)"/>
+  <!-- the mask: two halves, lit from the left -->
+  <path fill="url(#left)" d="M128 70 C108 70 92 66 78 58 C64 50 52 40 40 28 C40 56 44 76 52 92 C48 128 54 166 82 196 C98 213 114 222 128 228 Z"/>
+  <path fill="url(#right)" d="M128 70 C148 70 164 66 178 58 C192 50 204 40 216 28 C216 56 212 76 204 92 C208 128 202 166 174 196 C158 213 142 222 128 228 Z"/>
+  <!-- simplified for 16 to 32 pixels -->
+  <path fill="#14042b" d="M58 88 C84 88 108 100 118 126 C92 138 64 128 58 88 Z M198 88 C172 88 148 100 138 126 C164 138 192 128 198 88 Z"/>
+  <path fill="#14042b" d="M66 144 H190 C188 180 162 208 128 214 C94 208 68 180 66 144 Z"/>
+  <g stroke="#8ff6fc" stroke-width="18" stroke-linecap="round"><path d="M96 163v8M128 163v28M160 163v8"/></g>
+</svg>

@@ -1,3 +1,5 @@
+<img src="greyvox.svg" width="112" alt="Greyvox icon: a horned mask with a sound wave for a mouth">
+
 # Greyvox
 
 Real-time character voices for Linux. Talk into your microphone and Discord, games, browsers and recorders hear an orc, a dragon, a ghost or a realistic woman instead. It runs on the CPU, needs no account, and nothing leaves your computer.
