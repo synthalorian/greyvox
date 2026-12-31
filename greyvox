@@ -1,0 +1,295 @@
+#!/usr/bin/python3
+# Greyvox: character voices for roleplay. Window and command line.
+# SPDX-License-Identifier: GPL-2.0-or-later
+import array, json, os, re, socket, subprocess, sys, threading, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+SOCK = os.environ.get("GREYVOX_SOCKET", str(RUN / "greyvox.sock"))
+CONF = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "greyvox"
+GLOBALS = ("on", "denoise", "gate_db")
+GAMES = ("greymarch", "daedric", "skyrim")
+
+def read_json(p):
+    try: return json.loads(p.read_text())
+    except (OSError, ValueError): return {}
+def write_json(p, d):
+    CONF.mkdir(parents=True, exist_ok=True)
+    t = p.with_suffix(".tmp"); t.write_text(json.dumps(d, indent=1, ensure_ascii=False)); t.replace(p)
+def presets(): return {**read_json(HERE / "presets.json"), **read_json(CONF / "presets.json")}
+def settings(): return read_json(CONF / "settings.json")
+def remember(**kw): write_json(CONF / "settings.json", {**settings(), **kw})
+
+def ask(line, timeout=1.0):
+    """One command to the engine; None if it is not running."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(timeout); s.connect(SOCK); s.sendall(line.encode() + b"\n")
+            b = b""
+            while not b.endswith(b"\n"):
+                c = s.recv(4096)
+                if not c: break
+                b += c
+        return json.loads(b)
+    except (OSError, ValueError): return None
+
+def pactl(*a):
+    try: return subprocess.run(["pactl", *a], capture_output=True, text=True, timeout=3).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired): return ""
+
+def real_default():
+    """The computer's own default microphone, never Greyvox itself."""
+    d = pactl("get-default-source")
+    return d if d and d != "greyvox_mic" else settings().get("before", "")
+
+def everywhere(on):
+    """Make Greyvox the default microphone, so every app that has not picked one itself uses it. Off puts the old one back."""
+    now = pactl("get-default-source")
+    if on and now != "greyvox_mic":
+        remember(before=now); pactl("set-default-source", "greyvox_mic")
+    elif not on and now == "greyvox_mic" and settings().get("before"):
+        pactl("set-default-source", settings()["before"])
+
+def stop():
+    everywhere(False); ask("quit")
+
+def find_mic(seconds=4):
+    """Listen to every microphone at once and return the one that hears speech best. Keeps no sound."""
+    def level(p):
+        a = array.array("h"); b = p.communicate()[0]; a.frombytes(b[:len(b) // 2 * 2])
+        f = sorted((sum(x * x for x in a[i:i + 800]) / 800) ** .5 / 32768 for i in range(1600, len(a) - 800, 800))
+        return (f[int(len(f) * .9)], f[len(f) // 10]) if f else (0, 0)
+    ps = [(n, d, subprocess.Popen(["parec", "-d", n, "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=50", "--client-name=Greyvox microphone check"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)) for n, d in mics()]
+    t = threading.Timer(seconds, lambda: [p.terminate() for *_, p in ps]); t.start()
+    got = []
+    ths = [threading.Thread(target=lambda n=n, d=d, p=p: got.append((*level(p), n, d))) for n, d, p in ps]
+    for h in ths: h.start()
+    for h in ths: h.join()
+    ok = [(loud / max(floor, 3e-4), n, d) for loud, floor, n, d in got if loud > .003 and loud > 3 * floor]
+    return max(ok)[1:] if ok else None
+
+def start():
+    c = settings()
+    if ask("status"): return False
+    log = open(RUN / "greyvox.log", "w"); mic = c.get("mic") or real_default()
+    args = [f"--mic={mic}"] if mic else []
+    if c.get("apps"): args.append("--apps=" + ",".join(c["apps"]).lower())
+    args += [f"{k}={c[k]}" for k in GLOBALS if k in c and k != "on"]
+    p = subprocess.Popen([str(HERE / "greyvox-engine"), *args], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    for _ in range(60):
+        if ask("status"):
+            use(c.get("preset", "clean")); everywhere(c.get("everywhere", True)); return True
+        if p.poll() is not None: break
+        time.sleep(.05)
+    sys.exit("Greyvox engine did not start:\n" + (RUN / "greyvox.log").read_text())
+
+def use(name):
+    ps = presets()
+    if name not in ps: name = "clean"
+    r = ask(f"load {name} " + " ".join(f"{k}={v}" for k, v in ps[name]["p"].items()))
+    if r and r.get("ok"): remember(preset=name)
+    return r
+
+def mics():
+    try: l = json.loads(subprocess.run(["pactl", "-f", "json", "list", "sources"], capture_output=True, text=True, timeout=3).stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired): return []
+    return [(s["name"], s["description"]) for s in l if s["name"] != "greyvox_mic" and not s["name"].endswith(".monitor")]
+
+def route():
+    """Move the games' open microphones onto Greyvox by hand. Touches no other app."""
+    r = subprocess.run(["pactl", "-f", "json", "list", "source-outputs"], capture_output=True, text=True, timeout=3)
+    n = 0
+    for o in json.loads(r.stdout or "[]"):
+        p = o.get("properties", {}); who = p.get("application.name", "") + p.get("application.process.binary", "")
+        if any(g in who.lower() for g in settings().get("apps") or GAMES):
+            n += subprocess.run(["pactl", "move-source-output", str(o["index"]), "greyvox_mic"], timeout=3).returncode == 0
+    return n
+
+def shout(seconds):
+    """Thu'um for a moment, then back to the voice you had, sliders included."""
+    lock = RUN / "greyvox.shout"
+    st = ask("status")
+    if not st or st["preset"] == "thuum": return
+    ps = presets(); ask("load thuum " + " ".join(f"{k}={v}" for k, v in ps["thuum"]["p"].items()))
+    time.sleep(seconds)
+    now = ask("status")
+    if now and now["preset"] == "thuum":
+        ask(f"load {st['preset']} " + " ".join(f"{k}={v}" for k, v in st["params"].items() if k not in GLOBALS))
+
+HELP = """greyvox                    open the window
+greyvox start | stop       run or stop the voice without the window
+greyvox use NAME           switch voice (greyvox list shows the names)
+greyvox next | prev        step through the voices
+greyvox toggle             voice on / your own voice
+greyvox shout [SECONDS]    Thu'um for 3 seconds, then back
+greyvox route              reconnect a game by hand
+greyvox everywhere on|off  use the voice in every app, or only in games
+greyvox findmic            talk for 4 seconds; picks the microphone that hears you
+greyvox status | list"""
+
+def cli(a):
+    c = a[0]
+    if c in ("-h", "--help", "help"): print(HELP); return
+    if c == "list":
+        for k, v in presets().items(): print(f"{k:10} {v['title']}: {v['about']}")
+        return
+    if c == "start": print("Greyvox is running." if start() else "Greyvox was already running."); return
+    st = ask("status")
+    if not st: sys.exit("Greyvox is not running. Start it with: greyvox start")
+    if c == "stop": stop()
+    elif c == "everywhere" and len(a) > 1 and a[1] in ("on", "off"): remember(everywhere=a[1] == "on"); everywhere(a[1] == "on")
+    elif c == "findmic":
+        print("Talk now..."); m = find_mic()
+        if not m: sys.exit("No microphone heard you. Is it muted or unplugged?")
+        remember(mic=m[0]); ask(f"mic {m[0]}"); print(f"Using {m[1]}.")
+    elif c == "status": print(json.dumps(st, indent=1))
+    elif c == "use" and len(a) > 1:
+        if a[1] not in presets(): sys.exit(f"No voice called {a[1]}. See: greyvox list")
+        use(a[1])
+    elif c in ("next", "prev"):
+        k = list(presets()); i = k.index(st["preset"]) if st["preset"] in k else 0
+        use(k[(i + (1 if c == "next" else -1)) % len(k)])
+    elif c == "toggle": ask(f"set on {0 if st['params']['on'] > .5 else 1}")
+    elif c == "shout":
+        try: shout(min(30.0, max(.5, float(a[1]) if len(a) > 1 else 3.0)))
+        except ValueError: sys.exit("Seconds must be a number.")
+    elif c == "route":
+        n = route()
+        print("The game now hears Greyvox." if n else "No game has a microphone open right now. Join voice in game first, then run this again.")
+        sys.exit(0 if n else 1)
+    else: sys.exit(HELP)
+
+CSS = """
+window, .background { background: linear-gradient(170deg, #1a0b2e 0%, #241140 55%, #0d0221 100%); color: #f4eaff; }
+headerbar { background: transparent; box-shadow: none; }
+.logo { font-family: "3270 Nerd Font Propo", monospace; font-size: 26px; font-weight: bold; color: #ff7edb; text-shadow: 0 0 12px #ff2ec4; }
+.sub { color: #b9a3d9; }
+.card { background: rgba(43,20,74,.75); border: 1px solid #4a2380; border-radius: 12px; padding: 10px 8px; color: #f4eaff; box-shadow: none; transition: all 140ms; }
+.card:hover { border-color: #a855f7; background: rgba(66,30,112,.85); }
+.card:checked { border-color: #ff7edb; background: rgba(120,30,130,.55); box-shadow: 0 0 16px rgba(255,46,196,.45); }
+.card:focus-visible { outline: 2px solid #72f1f8; outline-offset: 2px; }
+.glyph { font-size: 28px; color: #72f1f8; } .card:checked .glyph { color: #ff7edb; text-shadow: 0 0 10px #ff2ec4; }
+.name { font-weight: bold; } .about { font-size: 11px; color: #cdbbe8; }
+.panel { background: rgba(26,11,46,.7); border: 1px solid #3d1a6e; border-radius: 12px; padding: 12px; }
+.live { color: #72f1f8; font-weight: bold; } .wait { color: #fede5d; }
+levelbar trough { background: #2b144a; border-radius: 5px; min-height: 10px; } levelbar block { min-height: 10px; border-radius: 5px; }
+levelbar block.filled { background: #72f1f8; } levelbar.out block.filled { background: #ff7edb; } levelbar block.empty { background: #2b144a; }
+scale highlight { background: #a855f7; } scale trough { background: #2b144a; }
+"""
+SLIDERS = [("pitch", "Pitch", -14, 14, .5), ("formant", "Throat size", .5, 1.8, .01), ("layer_mix", "Second voice", 0, 1, .01), ("breath", "Air", 0, 1, .01), ("growl", "Growl", 0, 1, .01),
+           ("drive", "Grit", 0, 1, .01), ("voc_mix", "Breath / machine", 0, 1, .01), ("echo_mix", "Echo", 0, 1, .01), ("verb_mix", "Hall", 0, 1, .01), ("gain_db", "Volume", -24, 24, .5)]
+
+def gui():
+    import gi
+    gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, GLib, Gtk
+    if not start(): everywhere(settings().get("everywhere", True))
+
+    class Win(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Greyvox", default_width=980, default_height=800)
+            self.quiet = True; self.shape = None; self.cards = {}; self.scales = {}
+            tb = Adw.ToolbarView(); hb = Adw.HeaderBar(); hb.set_title_widget(Gtk.Label(label="")); tb.add_top_bar(hb)
+            box = Gtk.Box(orientation=1, spacing=14, margin_start=20, margin_end=20, margin_bottom=20)
+            top = Gtk.Box(spacing=16); names = Gtk.Box(orientation=1, hexpand=True)
+            names.append(self.lab("GREYVOX", "logo")); self.state = self.lab("", "sub"); self.state.set_wrap(True); names.append(self.state); top.append(names)
+            self.on = self.switch(top, "Voice on", lambda v: self.send(f"set on {int(v)}"))
+            self.mon = self.switch(top, "Hear myself", lambda v: self.send(f"monitor {int(v)}"))
+            self.all = self.switch(top, "In every app", lambda v: (remember(everywhere=v), everywhere(v)))
+            self.quiet = True; self.all.set_active(settings().get("everywhere", True)); self.heard = time.monotonic()
+            self.den = self.switch(top, "Remove noise", lambda v: (self.send(f"set denoise {int(v)}"), remember(denoise=int(v))))
+            box.append(top)
+            lv = Gtk.Box(spacing=12, homogeneous=True); self.lin = self.level(lv, "You", "in"); self.lout = self.level(lv, "Character", "out"); box.append(lv)
+            self.flow = Gtk.FlowBox(selection_mode=0, homogeneous=True, min_children_per_line=2, max_children_per_line=6, row_spacing=8, column_spacing=8)
+            box.append(self.flow); self.fill()
+            pan = Gtk.Box(orientation=1, spacing=8, css_classes=["panel"]); head = Gtk.Box(spacing=8)
+            head.append(self.lab("Shape this voice", "name", hexpand=True))
+            self.entry = Gtk.Entry(placeholder_text="Name for your own voice", max_length=24, width_chars=22); self.entry.connect("activate", self.save); head.append(self.entry)
+            b = Gtk.Button(label="Save voice"); b.connect("clicked", self.save); head.append(b); pan.append(head)
+            grid = Gtk.FlowBox(selection_mode=0, homogeneous=True, min_children_per_line=1, max_children_per_line=3, column_spacing=16)
+            for k, t, lo, hi, st in SLIDERS:
+                r = Gtk.Box(spacing=8); l = self.lab(t, "sub"); l.set_size_request(118, -1); r.append(l)
+                s = Gtk.Scale.new_with_range(0, lo, hi, st); s.set_hexpand(True); s.set_draw_value(True); s.set_value_pos(1); s.update_property([Gtk.AccessibleProperty.LABEL], [t])
+                s.connect("value-changed", lambda s, k=k: self.quiet or self.send(f"set {k} {s.get_value():.3f}")); r.append(s); self.scales[k] = s; grid.append(r)
+            pan.append(grid); box.append(pan)
+            bot = Gtk.Box(spacing=10); bot.append(self.lab("Microphone", "sub"))
+            self.miclist = [("", "System default")] + mics(); d = Gtk.DropDown.new_from_strings([m[1] for m in self.miclist]); d.set_hexpand(True)
+            cur = settings().get("mic", ""); d.set_selected(next((i for i, m in enumerate(self.miclist) if m[0] == cur), 0)); d.connect("notify::selected", self.pick_mic); bot.append(d); self.drop = d
+            b = Gtk.Button(label="Find my mic", tooltip_text="Talk for 4 seconds. Greyvox picks the microphone that hears you best."); b.connect("clicked", self.do_find); bot.append(b)
+            b = Gtk.Button(label="Reconnect game", tooltip_text="Skyrim and its roleplay launchers connect by themselves. Use this if one did not."); b.connect("clicked", self.do_route); bot.append(b)
+            b = Gtk.Button(label="Stop Greyvox", css_classes=["destructive-action"], tooltip_text="Every app goes back to your real microphone"); b.connect("clicked", lambda _: (stop(), self.close())); bot.append(b); box.append(bot)
+            self.toasts = Adw.ToastOverlay(child=Gtk.ScrolledWindow(child=box, hscrollbar_policy=2)); tb.set_content(self.toasts); self.set_content(tb)
+            self.tick(); GLib.timeout_add(60, self.tick)
+        def lab(self, t, css, **kw): return Gtk.Label(label=t, xalign=0, css_classes=[css], **kw)
+        def switch(self, parent, text, fn):
+            b = Gtk.Box(orientation=1, spacing=4, valign=3); s = Gtk.Switch(halign=3); s.update_property([Gtk.AccessibleProperty.LABEL], [text])
+            s.connect("notify::active", lambda s, _: self.quiet or fn(s.get_active())); b.append(s); b.append(Gtk.Label(label=text, css_classes=["sub"])); parent.append(b); return s
+        def level(self, parent, text, css):
+            b = Gtk.Box(spacing=8); l = self.lab(text, "sub"); l.set_size_request(70, -1); b.append(l); v = Gtk.LevelBar(hexpand=True, valign=3, css_classes=[css])
+            for n in ("low", "high", "full"): v.remove_offset_value(n)
+            b.append(v); parent.append(b); return v
+        def fill(self):
+            self.flow.remove_all(); self.cards = {}; first = None
+            for k, v in presets().items():
+                b = Gtk.ToggleButton(css_classes=["card"]); c = Gtk.Box(orientation=1, spacing=2)
+                c.append(Gtk.Label(label=v.get("glyph", "✦"), css_classes=["glyph"])); c.append(Gtk.Label(label=v["title"], css_classes=["name"], ellipsize=3))
+                c.append(Gtk.Label(label=v["about"], css_classes=["about"], wrap=True, justify=2, max_width_chars=18, lines=2, ellipsize=3)); b.set_child(c)
+                if first: b.set_group(first)
+                else: first = b
+                b.connect("toggled", lambda b, k=k: None if self.quiet or not b.get_active() else self.pick(k)); self.cards[k] = b; self.flow.append(b)
+        def pick(self, k):
+            r = use(k); self.tick()
+            if r and not r.get("ok"): self.say("Greyvox was updated. Press Stop Greyvox, then open it again.")
+        def send(self, line): 
+            if not ask(line): self.say("The voice engine is not answering.")
+        def say(self, t): self.toasts.add_toast(Adw.Toast(title=t, timeout=4))
+        def pick_mic(self, d, _):
+            if self.quiet: return
+            m = self.miclist[d.get_selected()][0]; remember(mic=m); self.send(f"mic {m or real_default() or 'default'}"); self.heard = time.monotonic()
+        def do_find(self, b):
+            b.set_sensitive(False); b.set_label("Talk now…")
+            def done(m):
+                b.set_sensitive(True); b.set_label("Find my mic")
+                if not m: self.say("No microphone heard you. Is it muted or unplugged?"); return False
+                self.miclist = [("", "System default")] + mics(); self.quiet = True; self.drop.set_model(Gtk.StringList.new([x[1] for x in self.miclist]))
+                self.drop.set_selected(next((i for i, x in enumerate(self.miclist) if x[0] == m[0]), 0)); self.quiet = False
+                remember(mic=m[0]); self.send(f"mic {m[0]}"); self.heard = time.monotonic(); self.say(f"Using {m[1]}."); return False
+            threading.Thread(target=lambda: GLib.idle_add(done, find_mic()), daemon=True).start()
+        def do_route(self, _): self.say("The game now hears Greyvox." if route() else "No game has a microphone open. Join voice in game, then press this again.")
+        def save(self, _):
+            t = self.entry.get_text().strip(); k = "my-" + re.sub(r"[^a-z0-9]+", "-", t.lower()).strip("-"); st = ask("status")
+            if k == "my-" or not st: return self.say("Give the voice a name first.")
+            mine = read_json(CONF / "presets.json")
+            mine[k] = {"title": t, "glyph": "✦", "about": "Your own voice", "p": {a: round(b, 3) for a, b in st["params"].items() if a not in GLOBALS}}
+            write_json(CONF / "presets.json", mine); use(k); self.entry.set_text(""); self.quiet = True; self.fill(); self.shape = None; self.tick(); self.say(f"Saved {t}.")
+        def tick(self):
+            st = ask("status", .2)
+            if not st: self.state.set_label("The voice engine stopped. Close this window and open Greyvox again."); return True
+            self.quiet = True
+            self.lin.set_value(min(1, st["in"] ** .5)); self.lout.set_value(min(1, st["out"] ** .5)); p = st["params"]
+            shape = (st["preset"], st["monitor"], tuple(p.items()))
+            if shape != self.shape:
+                self.shape = shape; self.on.set_active(p["on"] > .5); self.den.set_active(p["denoise"] > .5); self.mon.set_active(st["monitor"])
+                if st["preset"] in self.cards: self.cards[st["preset"]].set_active(True)
+                for k, s in self.scales.items():
+                    if abs(s.get_value() - p[k]) > 1e-3: s.set_value(p[k])
+            if st["in"] > .001: self.heard = time.monotonic()
+            deaf = time.monotonic() - self.heard > 4
+            self.state.set_label("No sound from this microphone. Press Find my mic and talk." if deaf else "Live: " + ", ".join(st["apps"]) + " can hear your character" if st["in_use"] else "Ready. Waiting for an app to open its microphone.")
+            self.state.set_css_classes(["live" if st["in_use"] and not deaf else "wait"]); self.quiet = False; return True
+
+    opened = []
+    def activate(app):
+        w = app.get_active_window(); opened.append(1)
+        if not w:
+            Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+            c = Gtk.CssProvider(); c.load_from_string(CSS); Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), c, 900); w = Win(app)
+        w.present()
+    app = Adw.Application(application_id="io.github.synthalorian.Greyvox"); app.connect("activate", activate); app.run([])
+    if opened and ask("status"):   # closing the window must never unmask you mid-scene
+        try: subprocess.Popen(["notify-send", "-a", "Greyvox", "-i", "greyvox", "Your voice is still on", "Open Greyvox and press Stop Greyvox to turn it off."], start_new_session=True)
+        except OSError: pass
+
+if __name__ == "__main__": cli(sys.argv[1:]) if len(sys.argv) > 1 else gui()

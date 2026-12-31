@@ -1,0 +1,5 @@
+greyvox-engine
+samples/
+*.mp3
+*.log
+__pycache__/
